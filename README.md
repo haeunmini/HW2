@@ -31,3 +31,5 @@ py -m uvicorn app:app --host 127.0.0.1 --port 8000
 또는 Windows PowerShell에서 `.\run.ps1`을 실행할 수 있습니다. 브라우저에서 <http://127.0.0.1:8000>을 열고 JPG, PNG, WEBP 등 이미지를 업로드하세요. 업로드 이미지는 10MB 이하만 허용됩니다.
 
 모델을 사용할 수 없는 경우에도 서버는 실행되며, `/api/health`에서 모델 상태를 확인할 수 있습니다. 이 경우 결과는 모델 미사용 대체 결과로 표시됩니다.
+
+- Blue-green zero-downtime redeploy verified.
