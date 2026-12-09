@@ -7,8 +7,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
     HF_HOME=/opt/huggingface \
     TRANSFORMERS_CACHE=/opt/huggingface \
-    WASTE_MODEL=/opt/models/clip \
-    APP_VERSION=${GIT_SHA}
+    WASTE_MODEL=/opt/models/clip
 
 WORKDIR /app
 
@@ -24,6 +23,10 @@ RUN mkdir -p /opt/models/clip \
 
 COPY app.py categories.json ./
 COPY static ./static
+
+# Keep the deploy identity after all expensive dependency/model layers.
+ARG GIT_SHA=dev
+ENV APP_VERSION=${GIT_SHA}
 
 EXPOSE 8000
 CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000"]

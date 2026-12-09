@@ -1,111 +1,69 @@
 name: Deploy Docker image to local Windows runner
-
 on:
   workflow_run:
     workflows: ["Build and publish Docker image"]
     types: [completed]
   workflow_dispatch:
-
-permissions:
-  contents: read
-
-concurrency:
-  group: local-waste-classifier-deploy
-  cancel-in-progress: false
-
+permissions: { contents: read }
+concurrency: { group: local-waste-classifier-deploy, cancel-in-progress: false }
 jobs:
   deploy:
-    # The runner must be the registered Windows machine with Docker Desktop.
     if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
     runs-on: [self-hosted, Windows]
     timeout-minutes: 45
     env:
       IMAGE: ${{ secrets.DOCKERHUB_USERNAME }}/waste-classifier:${{ github.event.workflow_run.head_sha || github.sha }}
-      CONTAINER_NAME: waste-classifier
+      NETWORK: waste-classifier-net
+      NGINX: waste-classifier-nginx
     steps:
-      - name: Check out monitoring script
-        uses: actions/checkout@v4
-
-      - name: Prepare fixed verification image
+      - uses: actions/checkout@v4
+      - name: Prepare fixed image
         shell: powershell
         run: |
-          $bytes = [Convert]::FromBase64String('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=')
-          [IO.File]::WriteAllBytes((Join-Path $env:RUNNER_TEMP 'fixed-test.png'), $bytes)
-          New-Item -ItemType File -Force -Path (Join-Path $env:RUNNER_TEMP 'monitor.jsonl') | Out-Null
-
-      - name: Log in to Docker Hub
-        uses: docker/login-action@v3
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      - name: Pull the newly published image
+          $b=[Convert]::FromBase64String('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='); [IO.File]::WriteAllBytes((Join-Path $env:RUNNER_TEMP 'fixed-test.png'),$b)
+          New-Item -ItemType File -Force (Join-Path $env:RUNNER_TEMP 'monitor.jsonl') | Out-Null
+      - name: Pull image
         shell: powershell
+        env:
+          USER: ${{ secrets.DOCKERHUB_USERNAME }}
+          TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
+          docker login -u $env:USER -p $env:TOKEN; docker pull $env:IMAGE
           (Get-Date).ToUniversalTime().ToString('o') | Set-Content -Encoding utf8 (Join-Path $env:RUNNER_TEMP 'deploy-start.txt')
-          docker pull $env:IMAGE
-
-      - name: Start independent pre-deployment monitor
+      - name: Start Python monitor
         shell: powershell
         run: |
-          $log = Join-Path $env:RUNNER_TEMP 'monitor.jsonl'
-          $stop = Join-Path $env:RUNNER_TEMP 'monitor-complete.txt'
-          $script = Join-Path $env:GITHUB_WORKSPACE 'scripts/monitor.ps1'
-          Remove-Item $stop -Force -ErrorAction SilentlyContinue
-          $p = Start-Process powershell -ArgumentList "-NoProfile -File `"$script`" -ImagePath `"$env:RUNNER_TEMP/fixed-test.png`" -LogPath `"$log`" -StopFile `"$stop`"" -PassThru
-          Set-Content -Path (Join-Path $env:RUNNER_TEMP 'monitor.pid') -Value $p.Id
-          (Get-Date).ToUniversalTime().ToString('o') | Set-Content -Encoding utf8 (Join-Path $env:RUNNER_TEMP 'monitor-start.txt')
-          Start-Sleep -Seconds 3
-          try { Invoke-RestMethod http://127.0.0.1:8000/api/health | ConvertTo-Json -Compress } catch { Write-Host 'No pre-deployment service response.' }
-
-      - name: Replace the local container
+          $stop=Join-Path $env:RUNNER_TEMP 'monitor-complete.txt'; Remove-Item $stop -Force -ErrorAction SilentlyContinue
+          $p=Start-Process python -ArgumentList @('-u',"$env:GITHUB_WORKSPACE/scripts/monitor.py",'--image',"$env:RUNNER_TEMP/fixed-test.png",'--log',"$env:RUNNER_TEMP/monitor.jsonl",'--stop-file',$stop) -PassThru
+          Set-Content (Join-Path $env:RUNNER_TEMP 'monitor.pid') $p.Id; (Get-Date).ToUniversalTime().ToString('o') | Set-Content -Encoding utf8 (Join-Path $env:RUNNER_TEMP 'monitor-start.txt')
+      - name: Blue-green switch
         shell: powershell
         run: |
-          $existing = docker ps -aq --filter "name=^$env:CONTAINER_NAME$"
-          if ($existing) {
-            docker stop $env:CONTAINER_NAME
-            docker rm $env:CONTAINER_NAME
-          }
-          docker run --detach --name $env:CONTAINER_NAME --restart unless-stopped --publish 8000:8000 $env:IMAGE
-
-      - name: Verify application health
-        shell: powershell
-        run: |
-          $uri = 'http://127.0.0.1:8000/api/health'
-          $deadline = (Get-Date).AddMinutes(3)
-          do {
-            try {
-              $response = Invoke-RestMethod -Uri $uri -TimeoutSec 10
-              $response | ConvertTo-Json -Compress
-              if ($response.ok -and $response.model_loaded -and -not $response.model_error) {
-                (Get-Date).ToUniversalTime().ToString('o') | Set-Content -Encoding utf8 (Join-Path $env:RUNNER_TEMP 'deploy-end.txt')
-                exit 0
-              }
-            } catch {
-              Write-Host "Health check not ready: $($_.Exception.Message)"
-            }
-            Start-Sleep -Seconds 5
-          } while ((Get-Date) -lt $deadline)
-          Write-Host 'Container logs:'
-          docker logs $env:CONTAINER_NAME
-          throw 'The application did not report a loaded model at /api/health.'
-
-      - name: Keep monitoring for 30 seconds after deployment
+          $ErrorActionPreference='Stop'; docker network inspect $env:NETWORK *> $null; if($LASTEXITCODE -ne 0){docker network create $env:NETWORK}
+          $names=@(docker ps --filter 'name=^waste-classifier-(blue|green)$' --format '{{.Names}}'); $active='blue'; if($names -match 'waste-classifier-green'){$active='green'}; $inactive=if($active -eq 'blue'){'green'}else{'blue'}
+          $legacy=docker ps -aq --filter 'name=^waste-classifier$'; if($legacy){docker rm -f waste-classifier}
+          docker rm -f "waste-classifier-$inactive" 2>$null; docker run -d --name "waste-classifier-$inactive" --network $env:NETWORK --restart unless-stopped $env:IMAGE
+          $sha='${{ github.event.workflow_run.head_sha || github.sha }}'; $ready=$false; $until=(Get-Date).AddMinutes(5)
+          docker cp "$env:RUNNER_TEMP/fixed-test.png" "waste-classifier-$inactive`:/tmp/fixed-test.png"
+          do { try { $h=ConvertFrom-Json (docker exec "waste-classifier-$inactive" python -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/api/health').read().decode())"); $a=ConvertFrom-Json (docker exec "waste-classifier-$inactive" python -c "import urllib.request,uuid; b='----x'+uuid.uuid4().hex; d=open('/tmp/fixed-test.png','rb').read(); q=(('--'+b+'\r\nContent-Disposition: form-data; name=\"file\"; filename=\"fixed.png\"\r\nContent-Type: image/png\r\n\r\n').encode()+d+('--'+b+'--\r\n').encode()); r=urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:8000/api/analyze',data=q,headers={'Content-Type':'multipart/form-data; boundary='+b})); print(r.read().decode())"); if($h.ok -and $h.model_loaded -and $h.version -eq $sha -and $a.version -eq $sha -and $a.category_id){$ready=$true} } catch { Write-Host "Waiting for $inactive" }; if(-not $ready){Start-Sleep 5} } while(-not $ready -and (Get-Date) -lt $until)
+          if(-not $ready){docker logs "waste-classifier-$inactive"; throw 'Inactive color failed readiness; traffic was not switched.'}
+          $conf="events {} http { upstream app { server waste-classifier-$inactive`:8000; } server { listen 8000; location / { proxy_pass http://app; } } }"; Set-Content (Join-Path $env:RUNNER_TEMP 'nginx.conf') $conf -Encoding ascii
+          $oldng=docker ps -aq --filter "name=^$env:NGINX$"; if(-not $oldng){docker run -d --name $env:NGINX --network $env:NETWORK --restart unless-stopped -p 127.0.0.1:8000:8000 -v "$env:RUNNER_TEMP/nginx.conf:/etc/nginx/nginx.conf:ro" nginx:alpine; Start-Sleep 2} else {docker start $env:NGINX 2>$null; docker exec $env:NGINX nginx -s reload}
+          # This timestamp is the traffic-transition boundary used by summary.py.
+          (Get-Date).ToUniversalTime().ToString('o') | Set-Content -Encoding utf8 (Join-Path $env:RUNNER_TEMP 'deploy-end.txt')
+          if($names){docker rm -f "waste-classifier-$active" 2>$null}
+      - name: Monitor post-switch
         if: always()
         shell: powershell
         run: |
-          Start-Sleep -Seconds 30
+          Start-Sleep 30
           (Get-Date).ToUniversalTime().ToString('o') | Set-Content -Encoding utf8 (Join-Path $env:RUNNER_TEMP 'monitor-complete.txt')
-
-      - name: Publish monitoring summary and logs
+      - name: Summary
         if: always()
         shell: powershell
-        run: '& "$env:GITHUB_WORKSPACE/scripts/publish-summary.ps1"'
-
-      - name: Upload monitoring logs
+        run: |
+          python "$env:GITHUB_WORKSPACE/scripts/summary.py" --log "$env:RUNNER_TEMP/monitor.jsonl" --summary "$env:GITHUB_STEP_SUMMARY" --artifact "$env:GITHUB_WORKSPACE/deployment-monitor.jsonl" --deploy-start "$env:RUNNER_TEMP/deploy-start.txt" --transition "$env:RUNNER_TEMP/deploy-end.txt"
+          if ($LASTEXITCODE -ne 0) { Write-Host 'Monitoring had no successful requests; deployment summary was still written.' }
+      - uses: actions/upload-artifact@v4
         if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: deployment-monitor-log
-          path: deployment-monitor.jsonl
-          if-no-files-found: warn
+        with: { name: deployment-monitor-log, path: deployment-monitor.jsonl, if-no-files-found: warn }
