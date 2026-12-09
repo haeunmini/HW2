@@ -31,6 +31,7 @@ temp/
 # Local test artifacts
 test_images/
 *.jpg
+!tests/fixtures/monitor.jpg
 *.jpeg
 *.png
 *.webp
