@@ -18,7 +18,7 @@ def main():
     a = p.parse_args(); deadline = time.monotonic() + a.max_runtime
     os.makedirs(os.path.dirname(os.path.abspath(a.log)), exist_ok=True)
     while not os.path.exists(a.stop_file) and time.monotonic() < deadline:
-        started = now(); status = 0; success = False; version = ""; body = ""
+        started = now(); status = 0; success = False; version = ""; body = ""; error_type = ""
         try:
             payload, boundary = multipart(a.image)
             req = urllib.request.Request("http://127.0.0.1:8000/api/analyze", data=payload,
@@ -27,11 +27,15 @@ def main():
                 status = response.status; body = response.read().decode("utf-8", "replace")
             parsed = json.loads(body); version = str(parsed.get("version", ""))
             success = status == 200 and bool(parsed.get("category_id"))
-        except Exception as exc: body = str(exc)
+        except urllib.error.HTTPError as exc:
+            status = exc.code; error_type = type(exc).__name__; body = exc.read().decode("utf-8", "replace")
+        except Exception as exc:
+            error_type = type(exc).__name__; body = str(exc)
         finished = now()
         row = {"start": started.isoformat(), "end": finished.isoformat(),
                "latency_ms": round((finished-started).total_seconds()*1000, 2),
-               "status": status, "success": success, "version": version, "response": body}
+               "status": status, "success": success, "version": version,
+               "error_type": error_type, "response": body}
         with open(a.log, "a", encoding="utf-8") as out: out.write(json.dumps(row, ensure_ascii=False)+"\n")
         time.sleep(max(0, 1 - (now()-finished).total_seconds()))
 if __name__ == "__main__": main()
